@@ -1054,6 +1054,7 @@ static async Task TestNativeClaudeSanitizedCopyAsync()
     var sessionPath = fixture.WriteSession("""
         {"type":"user","message":{"role":"user","content":[{"type":"text","text":"FIRST-PROMPT"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"Zmlyc3Q="}}]}}
         {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"KEEP-RESPONSE"}]}}
+        {"type":"user","synthetic":"MALFORMED-SYNTHETIC-BYTES"
         {"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"ZGlyZWN0"}},{"type":"tool_result","tool_use_id":"synthetic-call","content":[{"type":"text","text":"KEEP-TOOL-TEXT"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"bmVzdGVk"}}]},{"type":"text","text":"KEEP-AFTER"}]}}
         """);
     var original = await File.ReadAllBytesAsync(sessionPath);
@@ -1075,7 +1076,10 @@ static async Task TestNativeClaudeSanitizedCopyAsync()
             AssertEqual(keepPlaceholders, sanitized.Contains("<image removed>", StringComparison.Ordinal), "native image placeholders");
             var report = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(outputDirectory, "sanitization-report.json")))!;
             AssertEqual(3, report["reconstructionStats"]!["droppedInputImageCount"]!.GetValue<int>(), "native images counted");
-            AssertTrue(original.SequenceEqual(await File.ReadAllBytesAsync(sessionPath)), "original transcript unchanged");
+            AssertTrue(!sanitized.Contains("MALFORMED-SYNTHETIC-BYTES", StringComparison.Ordinal), "unparseable row not copied verbatim");
+            AssertEqual(1, report["reconstructionStats"]!["omittedInvalidRecordCount"]!.GetValue<int>(), "omitted invalid rows counted");
+            var current = await File.ReadAllBytesAsync(sessionPath);
+            AssertTrue(original.SequenceEqual(current), "original transcript unchanged");
         }
         finally
         {
