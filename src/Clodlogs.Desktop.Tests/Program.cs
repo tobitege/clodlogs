@@ -45,6 +45,7 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("session scan returns partial results after cancellation", TestPartialSessionScanAsync),
     ("session probe preserves cancellation", TestSessionProbeCancellationAsync),
     ("sanitized copy strips response item images", TestSanitizedCopyAsync),
+    ("native sanitized copy preserves prompts and removes direct and nested images", TestNativeClaudeSanitizedCopyAsync),
     ("token usage separates cache and calculates costs", TestTokenUsagePricingAsync),
     ("anthropic pricing parser maps cache read and output", TestAnthropicPricingParser),
     ("token summary exports csv and markdown", TestTokenSummaryExports),
@@ -1045,6 +1046,42 @@ static async Task TestSanitizedCopyAsync()
     var sanitized = await File.ReadAllTextAsync(sanitizedPath, Encoding.UTF8);
     AssertContains("<image removed>", sanitized, "image placeholder");
     AssertTrue(!sanitized.Contains("data:image/png", StringComparison.Ordinal), "image data removed");
+}
+
+static async Task TestNativeClaudeSanitizedCopyAsync()
+{
+    using var fixture = new TempFixture();
+    var sessionPath = fixture.WriteSession("""
+        {"type":"user","message":{"role":"user","content":[{"type":"text","text":"FIRST-PROMPT"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"Zmlyc3Q="}}]}}
+        {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"KEEP-RESPONSE"}]}}
+        {"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"ZGlyZWN0"}},{"type":"tool_result","tool_use_id":"synthetic-call","content":[{"type":"text","text":"KEEP-TOOL-TEXT"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"bmVzdGVk"}}]},{"type":"text","text":"KEEP-AFTER"}]}}
+        """);
+    var original = await File.ReadAllBytesAsync(sessionPath);
+    foreach (var keepPlaceholders in new[] { true, false })
+    foreach (var stripBlobs in new[] { false, true })
+    {
+        var service = new ClaudeSessionService();
+        var job = service.StartSanitizedCopyJob(sessionPath, claudeHome: fixture.Root, chatName: "Synthetic Session", stripImageContent: keepPlaceholders, stripBlobContent: stripBlobs, createJsonlCopy: true, reAddToCurrentDay: false);
+        var status = await WaitForExportAsync(() => service.GetSanitizedCopyJobStatus(job.JobId));
+        AssertEqual("success", status.Kind, "native sanitize status");
+        var outputDirectory = status.OutputPath!;
+        try
+        {
+            var sanitized = await File.ReadAllTextAsync(Path.Combine(outputDirectory, "sanitized-session.jsonl"), Encoding.UTF8);
+            foreach (var marker in new[] { "FIRST-PROMPT", "KEEP-RESPONSE", "KEEP-TOOL-TEXT", "KEEP-AFTER", "synthetic-call" })
+                AssertContains(marker, sanitized, "native copy preserves text and tool linkage");
+            foreach (var marker in new[] { "Zmlyc3Q=", "ZGlyZWN0", "bmVzdGVk" })
+                AssertTrue(!sanitized.Contains(marker, StringComparison.Ordinal), "native image bytes removed");
+            AssertEqual(keepPlaceholders, sanitized.Contains("<image removed>", StringComparison.Ordinal), "native image placeholders");
+            var report = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(outputDirectory, "sanitization-report.json")))!;
+            AssertEqual(3, report["reconstructionStats"]!["droppedInputImageCount"]!.GetValue<int>(), "native images counted");
+            AssertTrue(original.SequenceEqual(await File.ReadAllBytesAsync(sessionPath)), "original transcript unchanged");
+        }
+        finally
+        {
+            Directory.Delete(outputDirectory, recursive: true);
+        }
+    }
 }
 
 static async Task TestHtmlExportInlineImagesAsync()
