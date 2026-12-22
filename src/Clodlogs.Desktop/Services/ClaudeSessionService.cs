@@ -1301,9 +1301,10 @@ public sealed partial class ClaudeSessionService
                 cancellationToken.ThrowIfCancellationRequested();
                 lineNumber++;
                 processed += Encoding.UTF8.GetByteCount(line) + 1;
-                var outputLine = lineNumber == 1
+                var firstMeta = lineNumber == 1
                     ? BuildSanitizedSessionMetaRecord(source, claudeHome, chatName, stripImageContent, stripBlobContent, createJsonlCopy, reAddToCurrentDay)
-                    : SanitizeJsonlLine(line, stripImageContent, stripBlobContent, stats) ?? line;
+                    : null;
+                var outputLine = SanitizeJsonlLine(line, stripImageContent, stripBlobContent, stats, firstMeta) ?? line;
                 await writer.WriteLineAsync(outputLine);
                 if (lineNumber % 25 == 0)
                 {
@@ -2673,24 +2674,31 @@ public sealed partial class ClaudeSessionService
         return Convert.ToHexString(bytes).ToLowerInvariant().Insert(20, "-").Insert(16, "-").Insert(12, "-").Insert(8, "-");
     }
 
-    private static string? SanitizeJsonlLine(string line, bool keepImagePlaceholders, bool stripBlobContent, SanitizedSessionStats stats)
+    private static string? SanitizeJsonlLine(string line, bool keepImagePlaceholders, bool stripBlobContent, SanitizedSessionStats stats, string? firstMeta)
     {
         JsonObject? record;
         try
         {
             record = JsonNode.Parse(line) as JsonObject;
         }
-        catch
+        catch (JsonException)
         {
-            return null;
+            // A malformed row cannot be safely inspected for embedded content.
+            stats.OmittedInvalidRecordCount++;
+            return new JsonObject { ["type"] = "sanitized_omitted_record" }.ToJsonString(CompactJsonOptions);
         }
 
         if (record is null)
         {
-            return null;
+            stats.OmittedInvalidRecordCount++;
+            return new JsonObject { ["type"] = "sanitized_omitted_record" }.ToJsonString(CompactJsonOptions);
         }
 
         var type = GetString(record, "type");
+        if (type == "session_meta" && firstMeta is not null)
+        {
+            return firstMeta;
+        }
         if (type == "event_msg")
         {
             return SanitizeEventMsg(record, keepImagePlaceholders, stripBlobContent, stats);
@@ -2719,7 +2727,52 @@ public sealed partial class ClaudeSessionService
             }
         }
 
+        // Native Claude content uses image blocks, including blocks nested in
+        // tool results. The legacy flag controls placeholders, not retention.
+        var previousImageCount = stats.DroppedInputImageCount;
+        var sanitizedRecord = SanitizeNativeImageBlocks(record, keepImagePlaceholders, stats);
+        if (stats.DroppedInputImageCount != previousImageCount)
+        {
+            return (sanitizedRecord ?? new JsonObject { ["type"] = "sanitized_omitted_record" })
+                .ToJsonString(CompactJsonOptions);
+        }
         return stripBlobContent ? record.ToJsonString(CompactJsonOptions) : null;
+    }
+
+    private static JsonNode? SanitizeNativeImageBlocks(JsonNode? node, bool keepImagePlaceholders, SanitizedSessionStats stats)
+    {
+        if (node is JsonObject obj)
+        {
+            if (GetString(obj, "type") == "image")
+            {
+                stats.DroppedInputImageCount++;
+                return keepImagePlaceholders
+                    ? new JsonObject { ["type"] = "text", ["text"] = "<image removed>" }
+                    : null;
+            }
+
+            foreach (var property in obj.ToArray())
+            {
+                var replacement = SanitizeNativeImageBlocks(property.Value, keepImagePlaceholders, stats);
+                if (!ReferenceEquals(property.Value, replacement))
+                    obj[property.Key] = replacement;
+            }
+        }
+        else if (node is JsonArray array)
+        {
+            for (var index = array.Count - 1; index >= 0; index--)
+            {
+                var item = array[index];
+                var replacement = SanitizeNativeImageBlocks(item, keepImagePlaceholders, stats);
+                if (ReferenceEquals(item, replacement))
+                    continue;
+                if (replacement is null)
+                    array.RemoveAt(index);
+                else
+                    array[index] = replacement;
+            }
+        }
+        return node;
     }
 
     private static string? SanitizeEventMsg(JsonObject record, bool keepImagePlaceholders, bool stripBlobContent, SanitizedSessionStats stats)
@@ -3257,6 +3310,7 @@ public sealed partial class ClaudeSessionService
     {
         public int DroppedInputImageCount { get; set; }
         public int DroppedLocalImageCount { get; set; }
+        public int OmittedInvalidRecordCount { get; set; }
         public int PreservedCommandExecutionCount { get; set; }
         public int PreservedReasoningCount { get; set; }
         public int ReconstructedMessageCount { get; set; }
@@ -3264,6 +3318,7 @@ public sealed partial class ClaudeSessionService
         {
             ["droppedInputImageCount"] = DroppedInputImageCount,
             ["droppedLocalImageCount"] = DroppedLocalImageCount,
+            ["omittedInvalidRecordCount"] = OmittedInvalidRecordCount,
             ["preservedCommandExecutionCount"] = PreservedCommandExecutionCount,
             ["preservedReasoningCount"] = PreservedReasoningCount,
             ["reconstructedMessageCount"] = ReconstructedMessageCount,
