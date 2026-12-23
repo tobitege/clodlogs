@@ -68,7 +68,7 @@ Current desktop app highlights:
 - summarizes Claude message usage for one selected session or all currently filtered sessions
 - shows environment status for Claude home access, `git`, and `rg`
 - opens a read-only full-window session replay dialog
-- creates sanitized session copies with optional image and blob removal
+- creates sanitized session copies, removing recognized embedded image blocks and optionally stripping supported blobs; these copies and their reports can still contain identifying text and filesystem paths and are not anonymous exports
 - lists and exports sessions from the command line, filtered by session, project, time window and title
 
 ## Large Session Handling
